@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Watch NVIDIA GPU memory usage and raise desktop alerts near exhaustion."""
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+APP_NAME = "VRAM Alert"
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "vram-alert.env"
+
+DEFAULTS = {
+    "VRAM_GPU": "0",
+    "VRAM_WARN_PCT": "85",
+    "VRAM_CRIT_PCT": "94",
+    "VRAM_RESET_PCT": "80",
+    "VRAM_INTERVAL": "2",
+    "VRAM_REPEAT": "60",
+    "VRAM_SOUND": "1",
+    "VRAM_RECOVERY": "1",
+}
+
+LEVEL_RANK = {"normal": 0, "warning": 1, "critical": 2}
+SOUNDS = {
+    "warning": "dialog-warning",
+    "critical": "dialog-error",
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def log(message: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+def load_config_file() -> None:
+    """Read KEY=VALUE overrides from the optional config file."""
+    if not CONFIG_PATH.is_file():
+        return
+    try:
+        lines = CONFIG_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        log(f"warning: could not read {CONFIG_PATH}: {exc}")
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if key in DEFAULTS and key not in os.environ:
+            os.environ[key] = value
+
+
+def parse_config() -> dict:
+    values = {key: os.environ.get(key, default) for key, default in DEFAULTS.items()}
+
+    def as_int(key: str, minimum: int, maximum: int) -> int:
+        try:
+            number = int(values[key])
+        except ValueError as exc:
+            raise ConfigError(f"{key} must be an integer (got {values[key]!r})") from exc
+        if not minimum <= number <= maximum:
+            raise ConfigError(f"{key} must be between {minimum} and {maximum} (got {number})")
+        return number
+
+    def as_bool(key: str) -> bool:
+        raw = values[key].lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"{key} must be 0 or 1 (got {values[key]!r})")
+
+    config = {
+        "gpu": values["VRAM_GPU"],
+        "warn_pct": as_int("VRAM_WARN_PCT", 1, 100),
+        "crit_pct": as_int("VRAM_CRIT_PCT", 1, 100),
+        "reset_pct": as_int("VRAM_RESET_PCT", 0, 100),
+        "interval": as_int("VRAM_INTERVAL", 1, 3600),
+        "repeat": as_int("VRAM_REPEAT", 0, 86400),
+        "sound": as_bool("VRAM_SOUND"),
+        "recovery": as_bool("VRAM_RECOVERY"),
+    }
+    if config["warn_pct"] >= config["crit_pct"]:
+        raise ConfigError("VRAM_WARN_PCT must be lower than VRAM_CRIT_PCT")
+    if config["reset_pct"] >= config["warn_pct"]:
+        raise ConfigError("VRAM_RESET_PCT must be lower than VRAM_WARN_PCT")
+    return config
+
+
+def read_vram(gpu: str) -> tuple[str, int, int]:
+    if not shutil.which("nvidia-smi"):
+        raise RuntimeError("nvidia-smi not found in PATH")
+    command = [
+        "nvidia-smi",
+        f"--id={gpu}",
+        "--query-gpu=name,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    line = result.stdout.strip().splitlines()[0]
+    parts = [part.strip() for part in line.split(",")]
+    if len(parts) < 3:
+        raise RuntimeError(f"unexpected nvidia-smi output: {line!r}")
+    name = parts[0]
+    used = int(float(parts[1]))
+    total = int(float(parts[2]))
+    if total <= 0:
+        raise RuntimeError(f"invalid total VRAM: {total}")
+    return name, used, total
+
+
+def notify(summary: str, body: str, urgency: str, icon: str, transient: bool = False) -> None:
+    command = [
+        "notify-send",
+        "--app-name",
+        APP_NAME,
+        "--icon",
+        icon,
+        "--urgency",
+        urgency,
+        "--hint",
+        "string:x-canonical-private-synchronous:vram-alert",
+    ]
+    if transient:
+        command += ["--hint", "int:transient:1"]
+    command += [summary, body]
+    try:
+        subprocess.run(command, check=True, timeout=10, capture_output=True)
+    except FileNotFoundError:
+        log("warning: notify-send not found; notification skipped")
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"warning: notification failed: {exc}")
+
+
+def play_sound(kind: str, children: list) -> None:
+    sound = SOUNDS.get(kind)
+    if not sound:
+        return
+    try:
+        if shutil.which("canberra-gtk-play"):
+            child = subprocess.Popen(
+                ["canberra-gtk-play", "-i", sound],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            audio = f"/usr/share/sounds/freedesktop/stereo/{sound}.oga"
+            if not shutil.which("pw-play") or not os.path.exists(audio):
+                return
+            child = subprocess.Popen(
+                ["pw-play", audio],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        children.append(child)
+    except OSError as exc:
+        log(f"warning: sound playback failed: {exc}")
+
+
+def describe(used: int, total: int, name: str) -> str:
+    free = total - used
+    pct = used * 100.0 / total
+    return f"{name}: {used} de {total} MiB usados ({free} MiB livres, {pct:.0f}%)."
+
+
+def send_alert(level: str, name: str, used: int, total: int, config: dict, children: list) -> None:
+    pct = used * 100.0 / total
+    if level == "critical":
+        summary = f"VRAM crítica: {pct:.0f}%"
+        body = describe(used, total, name) + " Feche apps pesados ou reduza a qualidade do jogo."
+        notify(summary, body, "critical", "dialog-error")
+    else:
+        summary = f"VRAM quase cheia: {pct:.0f}%"
+        body = describe(used, total, name) + " Feche apps pesados ou reduza a qualidade do jogo."
+        notify(summary, body, "normal", "dialog-warning")
+    if config["sound"]:
+        play_sound(level, children)
+    log(f"{level}: {summary} {body}")
+
+
+def send_recovery(name: str, used: int, total: int, config: dict) -> None:
+    pct = used * 100.0 / total
+    summary = f"VRAM liberada: {pct:.0f}%"
+    body = describe(used, total, name)
+    notify(summary, body, "low", "video-display", transient=True)
+    log(f"normal: {summary} {body}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Alert when NVIDIA VRAM usage gets too close to full.")
+    parser.add_argument("--status", action="store_true", help="print current VRAM usage and exit")
+    parser.add_argument("--test", action="store_true", help="send a test notification and exit")
+    args = parser.parse_args()
+
+    load_config_file()
+    try:
+        config = parse_config()
+    except ConfigError as exc:
+        print(f"vram-alert: configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.status or args.test:
+        try:
+            name, used, total = read_vram(config["gpu"])
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(f"vram-alert: {exc}", file=sys.stderr)
+            return 1
+        pct = used * 100.0 / total
+        if args.status:
+            print(f"{name}: {used} / {total} MiB ({pct:.1f}%)")
+            return 0
+        summary = "VRAM Alert: teste"
+        body = describe(used, total, name)
+        notify(summary, body, "normal", "dialog-warning")
+        if config["sound"]:
+            children: list = []
+            play_sound("warning", children)
+            for child in children:
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        print(f"{summary} - {body}")
+        return 0
+
+    stop = threading.Event()
+
+    def handle_signal(_signum, _frame) -> None:
+        stop.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    level = "normal"
+    last_alert = 0.0
+    last_error = 0.0
+    children: list = []
+    log(
+        "started: warn={warn_pct}% critical={crit_pct}% reset={reset_pct}% "
+        "interval={interval}s repeat={repeat}s gpu={gpu}".format(**config)
+    )
+
+    while not stop.is_set():
+        children = [child for child in children if child.poll() is None]
+        try:
+            name, used, total = read_vram(config["gpu"])
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            now = time.monotonic()
+            if now - last_error >= 60:
+                log(f"warning: could not read GPU usage: {exc}")
+                last_error = now
+            stop.wait(config["interval"])
+            continue
+
+        pct = used * 100.0 / total
+        if pct >= config["crit_pct"]:
+            new_level = "critical"
+        elif pct >= config["warn_pct"]:
+            new_level = "warning"
+        elif pct <= config["reset_pct"]:
+            new_level = "normal"
+        else:
+            new_level = level
+
+        now = time.monotonic()
+        if new_level != level:
+            previous = level
+            level = new_level
+            last_alert = now
+            if LEVEL_RANK[level] > LEVEL_RANK[previous]:
+                send_alert(level, name, used, total, config, children)
+            elif level == "normal" and config["recovery"]:
+                send_recovery(name, used, total, config)
+            else:
+                log(f"{previous} -> {level} ({pct:.0f}%)")
+        elif level != "normal" and config["repeat"] > 0 and now - last_alert >= config["repeat"]:
+            send_alert(level, name, used, total, config, children)
+            last_alert = now
+
+        stop.wait(config["interval"])
+
+    for child in children:
+        if child.poll() is None:
+            child.terminate()
+    log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

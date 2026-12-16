@@ -1,0 +1,14 @@
+[Unit]
+Description=VRAM Alert - NVIDIA GPU memory notifications
+Documentation=file://%h/vram-alert/README.md
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/vram-alert
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
