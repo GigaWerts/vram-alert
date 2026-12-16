@@ -14,6 +14,12 @@ from pathlib import Path
 APP_NAME = "VRAM Alert"
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "vram-alert.env"
 
+STATE_PATH = (
+    Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    / "vram-alert"
+    / "notification-id"
+)
+
 DEFAULTS = {
     "VRAM_GPU": "0",
     "VRAM_WARN_PCT": "85",
@@ -125,21 +131,134 @@ def read_vram(gpu: str) -> tuple[str, int, int]:
     return name, used, total
 
 
-def notify(summary: str, body: str, urgency: str, icon: str, transient: bool = False) -> None:
+class Notifier:
+    """Keep a single desktop notification, replacing it on every update."""
+
+    def __init__(self) -> None:
+        self.current_id = self._load_id()
+        self.close_at = None
+
+    def _load_id(self):
+        try:
+            return int(STATE_PATH.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+    def _save_id(self) -> None:
+        try:
+            if self.current_id is None:
+                STATE_PATH.unlink(missing_ok=True)
+            else:
+                STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                temporary = STATE_PATH.with_suffix(".tmp")
+                temporary.write_text(f"{self.current_id}\n", encoding="utf-8")
+                temporary.replace(STATE_PATH)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.current_id is None:
+            return
+        gdbus = shutil.which("gdbus")
+        if gdbus:
+            try:
+                subprocess.run(
+                    [
+                        gdbus,
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.Notifications",
+                        "--object-path",
+                        "/org/freedesktop/Notifications",
+                        "--method",
+                        "org.freedesktop.Notifications.CloseNotification",
+                        str(self.current_id),
+                    ],
+                    timeout=5,
+                    capture_output=True,
+                    check=False,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
+        self.current_id = None
+        self.close_at = None
+        self._save_id()
+
+    def cleanup_stale(self) -> None:
+        """Close a notification left behind by a previous run."""
+        if self.current_id is not None:
+            self.close()
+
+    def notify(
+        self,
+        summary: str,
+        body: str,
+        urgency: str,
+        icon: str,
+        transient: bool = False,
+        expire_ms: int | None = None,
+    ):
+        self.close_at = None
+        command = [
+            "notify-send",
+            "--print-id",
+            "--app-name",
+            APP_NAME,
+            "--icon",
+            icon,
+            "--urgency",
+            urgency,
+            "--hint",
+            "string:x-canonical-private-synchronous:vram-alert",
+        ]
+        if self.current_id is not None:
+            command += ["--replace-id", str(self.current_id)]
+        if transient:
+            command += ["--transient"]
+        if expire_ms is not None:
+            command += ["--expire-time", str(expire_ms)]
+        command += [summary, body]
+        try:
+            result = subprocess.run(
+                command,
+                check=True,
+                timeout=10,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            log("warning: notify-send not found; notification skipped")
+            return self.current_id
+        except (subprocess.SubprocessError, OSError) as exc:
+            log(f"warning: notification failed: {exc}")
+            return self.current_id
+        lines = result.stdout.strip().splitlines()
+        if lines:
+            try:
+                self.current_id = int(lines[-1].strip())
+                self._save_id()
+            except ValueError:
+                pass
+        return self.current_id
+
+
+def notify_once(summary: str, body: str, urgency: str, icon: str) -> None:
+    """Send a transient notification without touching the service state."""
     command = [
         "notify-send",
+        "--transient",
+        "--expire-time",
+        "4000",
         "--app-name",
         APP_NAME,
         "--icon",
         icon,
         "--urgency",
         urgency,
-        "--hint",
-        "string:x-canonical-private-synchronous:vram-alert",
+        summary,
+        body,
     ]
-    if transient:
-        command += ["--hint", "int:transient:1"]
-    command += [summary, body]
     try:
         subprocess.run(command, check=True, timeout=10, capture_output=True)
     except FileNotFoundError:
@@ -181,26 +300,35 @@ def describe(used: int, total: int, name: str) -> str:
     return f"{name}: {used} de {total} MiB usados ({free} MiB livres, {pct:.0f}%)."
 
 
-def send_alert(level: str, name: str, used: int, total: int, config: dict, children: list) -> None:
+def send_alert(
+    level: str,
+    name: str,
+    used: int,
+    total: int,
+    config: dict,
+    children: list,
+    notifier: Notifier,
+) -> None:
     pct = used * 100.0 / total
     if level == "critical":
         summary = f"VRAM crítica: {pct:.0f}%"
         body = describe(used, total, name) + " Feche apps pesados ou reduza a qualidade do jogo."
-        notify(summary, body, "critical", "dialog-error")
+        notifier.notify(summary, body, "critical", "dialog-error")
     else:
         summary = f"VRAM quase cheia: {pct:.0f}%"
         body = describe(used, total, name) + " Feche apps pesados ou reduza a qualidade do jogo."
-        notify(summary, body, "normal", "dialog-warning")
+        notifier.notify(summary, body, "normal", "dialog-warning")
     if config["sound"]:
         play_sound(level, children)
     log(f"{level}: {summary} {body}")
 
 
-def send_recovery(name: str, used: int, total: int, config: dict) -> None:
+def send_recovery(name: str, used: int, total: int, config: dict, notifier: Notifier) -> None:
     pct = used * 100.0 / total
     summary = f"VRAM liberada: {pct:.0f}%"
     body = describe(used, total, name)
-    notify(summary, body, "low", "video-display", transient=True)
+    notifier.notify(summary, body, "low", "video-display", transient=True, expire_ms=5000)
+    notifier.close_at = time.monotonic() + 6.0
     log(f"normal: {summary} {body}")
 
 
@@ -229,7 +357,7 @@ def main() -> int:
             return 0
         summary = "VRAM Alert: teste"
         body = describe(used, total, name)
-        notify(summary, body, "normal", "dialog-warning")
+        notify_once(summary, body, "normal", "dialog-warning")
         if config["sound"]:
             children: list = []
             play_sound("warning", children)
@@ -249,6 +377,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    notifier = Notifier()
+    notifier.cleanup_stale()
     level = "normal"
     last_alert = 0.0
     last_error = 0.0
@@ -260,6 +390,8 @@ def main() -> int:
 
     while not stop.is_set():
         children = [child for child in children if child.poll() is None]
+        if notifier.close_at is not None and time.monotonic() >= notifier.close_at:
+            notifier.close()
         try:
             name, used, total = read_vram(config["gpu"])
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -286,13 +418,13 @@ def main() -> int:
             level = new_level
             last_alert = now
             if LEVEL_RANK[level] > LEVEL_RANK[previous]:
-                send_alert(level, name, used, total, config, children)
+                send_alert(level, name, used, total, config, children, notifier)
             elif level == "normal" and config["recovery"]:
-                send_recovery(name, used, total, config)
+                send_recovery(name, used, total, config, notifier)
             else:
                 log(f"{previous} -> {level} ({pct:.0f}%)")
         elif level != "normal" and config["repeat"] > 0 and now - last_alert >= config["repeat"]:
-            send_alert(level, name, used, total, config, children)
+            send_alert(level, name, used, total, config, children, notifier)
             last_alert = now
 
         stop.wait(config["interval"])
@@ -300,6 +432,7 @@ def main() -> int:
     for child in children:
         if child.poll() is None:
             child.terminate()
+    notifier.close()
     log("stopped")
     return 0
 

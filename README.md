@@ -13,9 +13,17 @@ screen recording, especially on 4 GB GPUs.
 - Repeats the active alert every 60 seconds while usage stays high.
 - Resets the alert state only after usage drops to 80% or less (hysteresis).
 - Sends a short recovery notification when usage returns to normal.
+- Reuses a **single notification bubble**: warning, critical and repeat alerts
+  replace the existing notification instead of stacking new ones.
+- On recovery, the alert is replaced by a transient notice that closes
+  automatically after about 6 seconds.
+- Stores the last notification ID in
+  `~/.local/state/vram-alert/notification-id`; stale notifications left by a
+  previous run are closed on startup.
 - Logs state changes to the systemd user journal.
 
-Notifications use `notify-send`; alerts also play a freedesktop sound through
+Notifications use `notify-send` with `--print-id` and `--replace-id`, and are
+closed through `gdbus`; alerts also play a freedesktop sound through
 `canberra-gtk-play` (falling back to `pw-play`).
 
 ## Requirements
